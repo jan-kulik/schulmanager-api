@@ -1,10 +1,14 @@
 services:
   schulmanager-api:
+    image: ghcr.io/jan-kulik/schulmanager-api:latest
     build: .
-    image: schulmanager-api
     env_file:
       - path: .env
         format: raw # damit $ und # im Passwort unverändert bleiben
     ports:
       - "127.0.0.1:8000:8000"
     restart: unless-stopped
+
+networks:
+  default:
+    name: schulmanager
