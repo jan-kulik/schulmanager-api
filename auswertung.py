@@ -17,8 +17,10 @@ def stunden_auswerten(roh, zeiten, ab_wochen, eva=EVA_BEGRIFFE, klausurraum=KLAU
     zeit_nach_id = {z["id"]: z for z in zeiten}
     woche_am = {tag[:10]: w["name"] for w in ab_wochen for tag in w["dates"]}
     slots = defaultdict(list)
-    for eintrag in roh:
-        slots[eintrag["date"], eintrag["classHour"]["id"]].append(eintrag)
+    for i, eintrag in enumerate(roh):
+        stunde_id, nummer = _stunde(eintrag)
+        # Ohne Stunde ist unklar, was gleichzeitig liegt: jeder Eintrag bekommt einen eigenen Slot
+        slots[eintrag["date"], stunde_id if nummer else f"ohne Stunde {i}"].append(eintrag)
 
     ergebnis = []
     for (datum, stunde_id), slot in slots.items():
@@ -28,20 +30,27 @@ def stunden_auswerten(roh, zeiten, ab_wochen, eva=EVA_BEGRIFFE, klausurraum=KLAU
         zeit = zeit_nach_id.get(stunde_id)
         for eintrag in slot:
             neu, alt = eintrag.get("actualLesson"), eintrag.get("originalLessons") or []
-            nummer = eintrag["classHour"]["number"]
+            nummer = _stunde(eintrag)[1]
             ergebnis.append({
                 "datum": datum,
-                "stunde": int(nummer) if str(nummer).isdigit() else nummer,
+                "stunde": int(nummer) if nummer and nummer.isdigit() else nummer,
                 "von": zeit["fromByDay"][tag][:5] if zeit else None,
                 "bis": zeit["untilByDay"][tag][:5] if zeit else None,
                 "woche": woche_am.get(datum),
                 **_angaben([neu] if neu else alt),
-                "markierungen": _markierungen(eintrag, slot, eva, klausurraum),
-                "frei": eintrag.get("type") == "cancelledLesson" and not belegt,
+                "markierungen": _markierungen(eintrag, slot, eva, klausurraum) or ([] if nummer else ["UNBEKANNT"]),
+                "frei": eintrag.get("type") == "cancelledLesson" and not belegt and nummer is not None,
                 "original": {k: v for k, v in _angaben(alt).items() if k in ("raum", "lehrer")} if alt else None,
                 "kommentar": _kommentar(eintrag),
             })
-    return sorted(ergebnis, key=lambda s: (s["datum"], s["von"] or "", str(s["stunde"]).zfill(2)))
+    return sorted(ergebnis, key=lambda s: (s["datum"], s["stunde"] is None, s["von"] or "", str(s["stunde"]).zfill(2)))
+
+
+def _stunde(eintrag):
+    """(ID, Nummer) der Schulstunde, oder (None, None), wenn eins davon fehlt."""
+    stunde = eintrag.get("classHour") or {}
+    stunde_id, nummer = stunde.get("id"), stunde.get("number")
+    return (None, None) if stunde_id is None or nummer in (None, "") else (stunde_id, str(nummer))
 
 
 def _markierungen(eintrag, slot, eva, klausurraum):

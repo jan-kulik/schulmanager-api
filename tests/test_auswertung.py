@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from daten import AB_WOCHEN, KUNST, ZEITEN, eintrag, stunde
+from daten import AB_WOCHEN, KUNST, ZEITEN, eintrag, ohne_stunde, stunde
 
 from auswertung import (EVA_BEGRIFFE, begriffe, hausaufgaben_auswerten, kalender_auswerten,
                         stunden_auswerten)
@@ -143,3 +143,33 @@ def test_wiederkehrender_termin_behaelt_seine_regel_und_veranstalter_fehlt():
 def test_ohne_stundenzeiten_und_ab_wochen():
     s, = stunden_auswerten([eintrag("regularLesson", stunde())], [], [])
     assert (s["stunde"], s["von"], s["bis"], s["woche"]) == (3, None, None, None)
+
+
+@pytest.mark.parametrize("class_hour", [None, {}, {"id": 13, "number": None}])
+@pytest.mark.parametrize("typ, angaben, erwartet", [
+    ("regularLesson", {"neu": stunde()}, ["UNBEKANNT"]),
+    ("cancelledLesson", {"alt": stunde()}, ["ENTFALL"]),
+    ("changedLesson", {"neu": stunde(), "alt": stunde(), "kommentar": "EVA"}, ["EVA"]),
+])
+def test_eintrag_ohne_stunde(class_hour, typ, angaben, erwartet):
+    normal, s = auswerten(ohne_stunde(typ, class_hour, **angaben), eintrag("regularLesson", stunde()))
+    assert (normal["stunde"], normal["markierungen"]) == (3, [])
+    assert (s["stunde"], s["von"], s["bis"], s["frei"]) == (None, None, None, False)
+    assert (s["fach"], s["markierungen"]) == ("Mathematik", erwartet)
+
+
+def test_eintraege_ohne_stunde_gelten_nicht_als_gleicher_slot():
+    roh = (ohne_stunde("cancelledLesson", alt=stunde(lehrer=1)), ohne_stunde("specialLesson", neu=stunde(lehrer=2)),
+           eintrag("cancelledLesson", alt=stunde()))
+    assert [(s["markierungen"], s["frei"]) for s in auswerten(*roh)] == [
+        (["ENTFALL"], True), (["ENTFALL"], False), (["SONDERSTUNDE"], False)]
+
+
+@pytest.mark.parametrize("class_hour", [None, {"id": 13, "number": "3"}])
+def test_fehlendes_datum_bleibt_ein_fehler(class_hour):
+    roh = ohne_stunde("regularLesson", class_hour, neu=stunde())
+    with pytest.raises(TypeError):
+        auswerten({**roh, "date": None})
+    del roh["date"]
+    with pytest.raises(KeyError):
+        auswerten(roh)

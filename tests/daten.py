@@ -21,3 +21,7 @@ def eintrag(typ, neu=None, alt=None, kommentar=None, datum="2026-02-13", nummer=
     if alt:
         e["originalLessons"] = [alt]
     return e
+
+
+def ohne_stunde(typ, class_hour=None, **angaben):
+    return {**eintrag(typ, **angaben), "classHour": class_hour}
