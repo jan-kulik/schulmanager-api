@@ -65,6 +65,7 @@ class SchulmanagerClient:
         self._gewarnt = set()
         self.schueler = None
         self.bundle_version = None
+        self._neu_gesucht = None
 
     def anmelden(self):
         if self._gestoppt:
@@ -130,9 +131,12 @@ class SchulmanagerClient:
             self.anmelden()
             antwort = self._calls(anfragen)
         elif antwort.status_code == 400:  # so antwortet der Server ohne passende bundleVersion
-            bisher = self.bundle_version
-            if self.bundle_version_suchen() != bisher:
-                antwort = self._calls(anfragen)
+            # Eine Suche lädt viele Dateien, deshalb nach einem 400 höchstens einmal pro Stunde
+            if self._neu_gesucht is None or time.monotonic() - self._neu_gesucht >= 3600:
+                self._neu_gesucht = time.monotonic()
+                bisher = self.bundle_version
+                if self.bundle_version_suchen() != bisher:
+                    antwort = self._calls(anfragen)
         ergebnisse = _json(antwort, "Abruf").get("results")
         if not isinstance(ergebnisse, list) or len(ergebnisse) != len(anfragen):
             raise SchulmanagerFehler("Abruf: Anzahl der Ergebnisse passt nicht zur Anfrage")

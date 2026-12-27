@@ -152,3 +152,27 @@ def test_andere_fehler_sind_kein_gesperrtes_modul(antwort):
     with pytest.raises(SchulmanagerFehler) as fehler:
         c.hausaufgaben()
     assert not isinstance(fehler.value, ModulGesperrt)
+
+
+def test_bundle_version_wird_nach_400_hoechstens_einmal_pro_stunde_gesucht(monkeypatch):
+    uhr = {"jetzt": 1000.0}
+    monkeypatch.setattr("schulmanager.time.monotonic", lambda: uhr["jetzt"])
+    c, pfade = client({"associatedStudent": KIND_1}, calls=[httpx.Response(400) for _ in range(20)])
+    def versuch():
+        with pytest.raises(SchulmanagerFehler, match="HTTP 400"):
+            c.hausaufgaben()
+        return pfade.count("/")
+    assert [versuch(), versuch()] == [1, 1]
+    uhr["jetzt"] += 3599
+    assert versuch() == 1
+    uhr["jetzt"] += 1
+    assert versuch() == 2
+
+
+def test_erste_suche_nach_dem_start_zaehlt_nicht_zur_begrenzung():
+    c, pfade = client({"associatedStudent": KIND_1}, calls=[httpx.Response(400) for _ in range(5)])
+    c.bundle_version = None
+    for _ in range(3):
+        with pytest.raises(SchulmanagerFehler, match="HTTP 400"):
+            c.hausaufgaben()
+    assert pfade.count("/") == 2  # erste Suche und eine erneute nach dem 400
