@@ -1,161 +1,136 @@
-"""Ruft Schulmanager regelmäßig ab und stellt den letzten Stand als JSON-API bereit."""
+"""JSON-API für andere Projekte. Ruft Schulmanager nur ab, wenn jemand die API anfragt."""
 
 import hmac
-import json
 import logging
 import os
-import random
-import tempfile
 import threading
+import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from pathlib import Path
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from auswertung import (BERLIN, EVA_BEGRIFFE, KLAUSURRAUM_BEGRIFFE, begriffe, hausaufgaben_auswerten,
                         kalender_auswerten, stunden_auswerten)
-from push import Ntfy, meldbar, nachricht
-from schulmanager import AnmeldungGestoppt, SchulmanagerFehler, client_aus_umgebung
+from schulmanager import (AnmeldungGestoppt, ModulGesperrt, SchulmanagerFehler, ZuVieleAnfragen,
+                          client_aus_umgebung)
 
 log = logging.getLogger("dienst")
-ZWEI_STUNDEN = timedelta(hours=2)
+BREMSE = 60  # Sekunden, in denen dieselbe Abfrage nicht noch einmal zu Schulmanager geht
+SPEICHER_MAX = 20
 
 
 def jetzt():
     return datetime.now(BERLIN)
 
 
-def pause(zeit):
-    """Abstand zum nächsten Abruf: werktags 6 bis 18 Uhr 15 Minuten, sonst 2 Stunden."""
-    if zeit.weekday() < 5 and 6 <= zeit.hour < 18:
-        return timedelta(minutes=15)
-    sechs = zeit.replace(hour=6, minute=0, second=0, microsecond=0)
-    if zeit.weekday() < 5 and zeit < sechs:
-        return min(ZWEI_STUNDEN, sechs - zeit)
-    return ZWEI_STUNDEN
+def sekunden():
+    return time.monotonic()
+
+
+@dataclass
+class Eintrag:
+    daten: Any = None
+    aktualisiert_am: str | None = None  # letzter erfolgreicher Abruf
+    versucht: float = 0  # letzter Versuch, auch ein fehlgeschlagener
+    fehler: Exception | None = None
 
 
 class Dienst:
-    def __init__(self, client, datei, ntfy=None, eva=EVA_BEGRIFFE, klausurraum=KLAUSURRAUM_BEGRIFFE):
-        self.client, self.datei, self.ntfy = client, Path(datei), ntfy
-        self.eva, self.klausurraum = eva, klausurraum
-        self.stand = json.loads(self.datei.read_text("utf-8")) if self.datei.exists() else {}
-        self.fehler = dict.fromkeys(("stundenplan", "hausaufgaben", "kalender"), False)
-        self.angehalten = False
-        self._rest_ab = None
-        self._ende = threading.Event()
+    def __init__(self, client, eva=EVA_BEGRIFFE, klausurraum=KLAUSURRAUM_BEGRIFFE, angehalten=None):
+        self.client, self.eva, self.klausurraum = client, eva, klausurraum
+        self.angehalten = angehalten  # Grund, warum bis zum Neustart nichts mehr abgerufen wird
+        self.aktualisiert_am = None
+        self._letzter = "bereit"
+        self._speicher = {}
+        self._lock = threading.Lock()
+        self._pause_bis, self._pause_fehler = 0, None
 
-    def starten(self):
-        threading.Thread(target=self._schleife, daemon=True).start()
+    @property
+    def status(self):
+        return "angehalten" if self.angehalten else self._letzter
 
-    def beenden(self):
-        self._ende.set()
+    def stundenplan(self, von, bis):
+        """Ganze Wochen, damit ähnliche Zeiträume denselben Zwischenspeicher nutzen."""
+        montag, letzter = von - timedelta(days=von.weekday()), bis - timedelta(days=bis.weekday())
+        wochen = [(montag + timedelta(days=t), montag + timedelta(days=t + 6))
+                  for t in range(0, (letzter - montag).days + 1, 7)]
+        return self._holen(("stundenplan", montag, letzter), lambda: stunden_auswerten(
+            *self.client.stundenplan(*wochen), self.eva, self.klausurraum))
 
-    def _schleife(self):
-        fehlversuche = 0
-        while not self.angehalten:
-            if self.abrufen():
-                fehlversuche = 0
-                warten = pause(jetzt()).total_seconds()
-            elif self.angehalten:
-                return
-            else:
-                fehlversuche += 1
-                warten = min(60 * 2 ** min(fehlversuche, 6), 3420)  # mit Zufallsanteil höchstens 1 Stunde
-            if self._ende.wait(warten + random.uniform(0, 180)):
-                return
+    def hausaufgaben(self):
+        return self._holen(("hausaufgaben",), lambda: hausaufgaben_auswerten(self.client.hausaufgaben()))
 
-    def abrufen(self):
-        """Ein Durchgang. False, wenn der Stundenplan nicht geholt werden konnte."""
-        ok = self._versuchen("stundenplan", self._stundenplan_holen)
-        if ok:
-            self._pushen()
-            if self._rest_ab is None or jetzt() >= self._rest_ab:
-                self._rest_ab = jetzt() + ZWEI_STUNDEN
-                self._versuchen("hausaufgaben", self._hausaufgaben_holen)
-                if not self.angehalten:
-                    self._versuchen("kalender", self._kalender_holen)
-        return ok
+    def kalender(self, von, bis):
+        return self._holen(("kalender", von, bis), lambda: kalender_auswerten(*self.client.kalender(von, bis)))
 
-    def _versuchen(self, bereich, holen):
+    def _holen(self, schluessel, abruf):
+        """Liefert (Daten, Metadaten) oder einen HTTP-Fehler, aber nie leere Daten nach einem Fehler."""
+        eintrag = self._gemerkt(schluessel)
+        if eintrag is None:
+            with self._lock:
+                # Wer gewartet hat, findet hier meist schon das Ergebnis der Anfrage davor
+                eintrag = self._gemerkt(schluessel) or self._abrufen(schluessel, abruf)
+        if isinstance(eintrag.fehler, ModulGesperrt):
+            raise HTTPException(404, "Dieses Modul ist für deinen Account nicht freigeschaltet")
+        if eintrag.aktualisiert_am is None:
+            grund = eintrag.fehler if isinstance(eintrag.fehler, SchulmanagerFehler) else "unerwartete Antwort"
+            raise HTTPException(502, f"Abruf bei Schulmanager fehlgeschlagen: {grund}")
+        return eintrag.daten, {"aktualisiertAm": eintrag.aktualisiert_am, "veraltet": eintrag.fehler is not None}
+
+    def _gemerkt(self, schluessel):
+        """Eintrag, der ohne neuen Abruf gilt, oder None."""
+        if self.angehalten:
+            raise HTTPException(503, self.angehalten)
+        eintrag = self._speicher.get(schluessel)
+        if eintrag and sekunden() - eintrag.versucht < BREMSE:
+            return eintrag
+        if sekunden() < self._pause_bis:
+            alt = eintrag or Eintrag()
+            return Eintrag(alt.daten, alt.aktualisiert_am, alt.versucht, self._pause_fehler)
+        return None
+
+    def _abrufen(self, schluessel, abruf):
+        alt = self._speicher.get(schluessel) or Eintrag()
+        neu = Eintrag(alt.daten, alt.aktualisiert_am)
         try:
-            neu = holen()
-            self._speichern({bereich: {**neu, "aktualisiertAm": jetzt().isoformat(timespec="seconds")}})
+            neu.daten = abruf()
+            neu.aktualisiert_am = self.aktualisiert_am = jetzt().isoformat(timespec="seconds")
         except AnmeldungGestoppt as fehler:
-            self.angehalten = True
-            self.fehler = dict.fromkeys(self.fehler, True)
-            log.error("Angehalten bis zum Neustart: %s", fehler)
-            if self.ntfy:
-                self.ntfy.senden("Anmeldung bei Schulmanager fehlgeschlagen. Der Dienst ruft nichts mehr ab, "
-                                 "bis er neu gestartet wird. Details stehen im Log.")
-            return False
-        except SchulmanagerFehler as fehler:
-            log.warning("%s: %s", bereich, fehler)
+            self.angehalten = str(fehler)
+            # Der Grund kann Vornamen und IDs enthalten, deshalb steht er nur in der API-Antwort
+            log.error("Bis zum Neustart angehalten. Den Grund nennt die Antwort von /stundenplan.")
+            raise HTTPException(503, self.angehalten) from None
         except Exception as fehler:
-            # Nur der Typ: die Meldung könnte Schuldaten enthalten
-            log.error("%s: unerwarteter Fehler %s", bereich, type(fehler).__name__)
-        else:
-            self.fehler[bereich] = False
-            return True
-        self.fehler[bereich] = True
-        return False
-
-    def _stundenplan_holen(self):
-        heute = jetzt().date()
-        montag = heute - timedelta(days=heute.weekday())
-        wochen = [(montag + timedelta(days=t), montag + timedelta(days=t + 6)) for t in (0, 7)]
-        roh, zeiten, ab_wochen = self.client.stundenplan(*wochen)
-        return {"von": str(montag), "bis": str(wochen[-1][1]),
-                "stunden": stunden_auswerten(roh, zeiten, ab_wochen, self.eva, self.klausurraum)}
-
-    def _hausaufgaben_holen(self):
-        return {"hausaufgaben": hausaufgaben_auswerten(self.client.hausaufgaben())}
-
-    def _kalender_holen(self):
-        heute = jetzt().date()
-        return {"termine": kalender_auswerten(*self.client.kalender(heute, heute + timedelta(days=90)))}
-
-    def _pushen(self):
-        if not self.ntfy:
-            return
-        heute, stunden = jetzt().date(), self.stand["stundenplan"]["stunden"]
-        text = nachricht(stunden, self.stand.get("gemeldet", []), heute)
-        if text and not self.ntfy.senden(text):
-            log.warning("Push fehlgeschlagen, neuer Versuch beim nächsten Abruf")
-            return
-        self._speichern({"gemeldet": meldbar(stunden, heute)})
-
-    def _speichern(self, neu):
-        stand = {**self.stand, **neu}
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.datei.parent, delete=False) as f:
-            json.dump(stand, f, ensure_ascii=False)
-        os.replace(f.name, self.datei)
-        self.stand = stand
-
-    def lesen(self, bereich):
-        """Letzter guter Stand. Ohne Daten ein Fehler, damit das nie wie 'keine Stunden' aussieht."""
-        daten = self.stand.get(bereich)
-        if daten is None:
-            raise HTTPException(503, "Noch keine Daten abgerufen")
-        return daten, {"aktualisiertAm": daten["aktualisiertAm"], "veraltet": self.veraltet(bereich)}
-
-    def veraltet(self, bereich):
-        daten = self.stand.get(bereich)
-        return (daten is None or self.fehler[bereich]
-                or jetzt() - datetime.fromisoformat(daten["aktualisiertAm"]) > timedelta(hours=3))
+            neu.fehler = fehler
+            if isinstance(fehler, SchulmanagerFehler):
+                log.warning("%s: %s", schluessel[0], fehler)
+            else:
+                # Nur der Typ: die Meldung könnte Schuldaten enthalten
+                log.error("%s: unerwarteter Fehler %s", schluessel[0], type(fehler).__name__)
+            if isinstance(fehler, ZuVieleAnfragen):
+                self._pause_bis, self._pause_fehler = sekunden() + fehler.warten, fehler
+        # Ein gesperrtes Modul ist eine klare Auskunft und keine Störung
+        self._letzter = "fehler" if neu.fehler and not isinstance(neu.fehler, ModulGesperrt) else "ok"
+        neu.versucht = sekunden()
+        self._speicher.pop(schluessel, None)
+        self._speicher[schluessel] = neu
+        while len(self._speicher) > SPEICHER_MAX:
+            del self._speicher[next(iter(self._speicher))]
+        return neu
 
 
 def dienst_aus_umgebung(env=os.environ):
-    ntfy = None
-    if env.get("NTFY_TOPIC"):
-        ntfy = Ntfy(env.get("NTFY_URL") or "https://ntfy.sh", env["NTFY_TOPIC"], env.get("NTFY_TOKEN"))
-    return Dienst(
-        client_aus_umgebung(env), Path(env.get("DATEN_ORDNER") or "/daten") / "stand.json", ntfy,
-        begriffe(env.get("EVA_BEGRIFFE"), EVA_BEGRIFFE),
-        begriffe(env.get("KLAUSURRAUM_BEGRIFFE"), KLAUSURRAUM_BEGRIFFE),
-    )
+    try:
+        client, angehalten = client_aus_umgebung(env), None
+    except AnmeldungGestoppt as fehler:
+        client, angehalten = None, str(fehler)
+        log.error("Angehalten: %s", fehler)
+    return Dienst(client, begriffe(env.get("EVA_BEGRIFFE"), EVA_BEGRIFFE),
+                  begriffe(env.get("KLAUSURRAUM_BEGRIFFE"), KLAUSURRAUM_BEGRIFFE), angehalten)
 
 
 @asynccontextmanager
@@ -165,9 +140,7 @@ async def lebenszyklus(app):
     if not app.state.api_key:
         raise RuntimeError("API_KEY fehlt in der .env")
     app.state.dienst = dienst_aus_umgebung()
-    app.state.dienst.starten()
     yield
-    app.state.dienst.beenden()
 
 
 app = FastAPI(title="Schulmanager-API (inoffiziell)", lifespan=lebenszyklus)
@@ -180,39 +153,55 @@ def angemeldet(request: Request,
     return request.app.state.dienst
 
 
+def zeitraum(von, bis, standard_bis, tage_max, grenze):
+    """Füllt fehlende Angaben auf: von ist sonst heute, bis ergibt sich sonst aus von."""
+    von = von or jetzt().date()
+    try:
+        bis = bis or standard_bis(von)
+        # Beide Wochen müssen ganz im gültigen Bereich von date liegen
+        von - timedelta(days=6), bis + timedelta(days=6)
+    except OverflowError:
+        raise HTTPException(422, "Datum liegt außerhalb des gültigen Bereichs") from None
+    if von > bis:
+        raise HTTPException(422, "von liegt nach bis")
+    if (bis - von).days >= tage_max:
+        raise HTTPException(422, f"Höchstens {grenze} am Stück")
+    return von, bis
+
+
+def ende_naechster_woche(tag):
+    return tag + timedelta(days=13 - tag.weekday())
+
+
 @app.get("/stundenplan")
 def stundenplan(von: date | None = None, bis: date | None = None, dienst: Dienst = Depends(angemeldet)):
-    daten, meta = dienst.lesen("stundenplan")
-    von, bis = str(von or jetzt().date()), str(bis or daten["bis"])
-    if von < daten["von"] or bis > daten["bis"] or von > bis:
-        raise HTTPException(422, f"Gespeichert ist nur {daten['von']} bis {daten['bis']}")
-    return {**meta, "von": von, "bis": bis, "stunden": [s for s in daten["stunden"] if von <= s["datum"] <= bis]}
+    von, bis = zeitraum(von, bis, ende_naechster_woche, 35, "5 Wochen")
+    stunden, meta = dienst.stundenplan(von, bis)
+    return {**meta, "von": str(von), "bis": str(bis),
+            "stunden": [s for s in stunden if str(von) <= s["datum"] <= str(bis)]}
 
 
 @app.get("/aenderungen")
 def aenderungen(dienst: Dienst = Depends(angemeldet)):
-    daten, meta = dienst.lesen("stundenplan")
-    heute = str(jetzt().date())
-    if heute > daten["bis"]:
-        raise HTTPException(503, f"Gespeichert ist nur {daten['von']} bis {daten['bis']}")
-    return {**meta, "stunden": [s for s in daten["stunden"] if s["markierungen"] and s["datum"] >= heute]}
+    heute = jetzt().date()
+    stunden, meta = dienst.stundenplan(heute, ende_naechster_woche(heute))
+    return {**meta, "stunden": [s for s in stunden if s["markierungen"] and s["datum"] >= str(heute)]}
 
 
 @app.get("/hausaufgaben")
 def hausaufgaben(dienst: Dienst = Depends(angemeldet)):
-    daten, meta = dienst.lesen("hausaufgaben")
-    return {**meta, "hausaufgaben": daten["hausaufgaben"]}
+    daten, meta = dienst.hausaufgaben()
+    return {**meta, "hausaufgaben": daten}
 
 
 @app.get("/kalender")
-def kalender(dienst: Dienst = Depends(angemeldet)):
-    daten, meta = dienst.lesen("kalender")
-    return {**meta, "termine": daten["termine"]}
+def kalender(von: date | None = None, bis: date | None = None, dienst: Dienst = Depends(angemeldet)):
+    termine, meta = dienst.kalender(*zeitraum(von, bis, lambda tag: tag + timedelta(days=90), 366, "1 Jahr"))
+    return {**meta, "termine": termine}
 
 
 @app.get("/health")
-def health(request: Request):
+async def health(request: Request):  # async, damit wartende Abrufe die Antwort nicht aufhalten
     dienst = request.app.state.dienst
-    veraltet = dienst.veraltet("stundenplan")
-    return {"status": "angehalten" if dienst.angehalten else "veraltet" if veraltet else "ok",
-            "aktualisiertAm": dienst.stand.get("stundenplan", {}).get("aktualisiertAm"), "veraltet": veraltet}
+    return {"status": dienst.status, "aktualisiertAm": dienst.aktualisiert_am,
+            "veraltet": dienst.status in ("fehler", "angehalten")}
