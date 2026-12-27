@@ -58,6 +58,7 @@ class SchulmanagerClient:
         self._jwt = None
         self._jwt_bis = 0
         self._gestoppt = None
+        self._gewarnt = set()
         self.schueler = None
         self.bundle_version = None
 
@@ -108,8 +109,11 @@ class SchulmanagerClient:
             raise AnmeldungGestoppt(f"Mehrere Kinder gefunden. Bitte SCHUELER_ID setzen: {auswahl}")
         return next(iter(nach_id.values()))
 
-    def abrufen(self, *anfragen):
-        """Nimmt (modul, endpunkt, parameter) und liefert die Daten in derselben Reihenfolge."""
+    def abrufen(self, *anfragen, optional=()):
+        """Nimmt (modul, endpunkt, parameter) und liefert die Daten in derselben Reihenfolge.
+
+        Schlägt ein Endpunkt fehl, gibt es einen Fehler. Nur die in `optional` liefern dann None.
+        """
         for modul, endpunkt, _ in anfragen:
             if (modul, endpunkt) not in ERLAUBT:
                 raise ValueError(f"Endpunkt nicht erlaubt: {modul}/{endpunkt}")
@@ -128,21 +132,33 @@ class SchulmanagerClient:
         ergebnisse = _json(antwort, "Abruf").get("results")
         if not isinstance(ergebnisse, list) or len(ergebnisse) != len(anfragen):
             raise SchulmanagerFehler("Abruf: Anzahl der Ergebnisse passt nicht zur Anfrage")
+        daten = []
         for (modul, endpunkt, _), ergebnis in zip(anfragen, ergebnisse):
-            if ergebnis.get("status") != 200 or "data" not in ergebnis:
+            ok = ergebnis.get("status") == 200 and "data" in ergebnis
+            if not ok and endpunkt not in optional:
                 raise SchulmanagerFehler(f"{modul}/{endpunkt}: Status {ergebnis.get('status')}")
-        return [e["data"] for e in ergebnisse]
+            daten.append(ergebnis["data"] if ok else None)
+        return daten
 
     def stundenplan(self, *wochen):
         """Nimmt (start, ende) je Woche. Liefert (Stunden, Stundenzeiten, A/B-Wochen)."""
         schueler = self._angemeldeter_schueler()
+        nebendaten = ("get-class-hours", "get-occurrences-of-current-term")
         *stunden, zeiten, ab_wochen = self.abrufen(
             *(("schedules", "get-actual-lessons",
                {"student": schueler, "start": str(start), "end": str(ende)}) for start, ende in wochen),
             ("schedules", "get-class-hours", {}),
             ("schedules", "get-occurrences-of-current-term", {}),
+            optional=nebendaten,
         )
-        return [s for woche in stunden for s in woche], zeiten, ab_wochen
+        if not all(isinstance(woche, list) for woche in stunden):
+            raise SchulmanagerFehler("schedules/get-actual-lessons: Antwort ist keine Liste")
+        for name, daten in zip(nebendaten, (zeiten, ab_wochen)):
+            if not isinstance(daten, list) and name not in self._gewarnt:
+                self._gewarnt.add(name)
+                log.warning("schedules/%s liefert keine Daten, der Stundenplan kommt ohne sie", name)
+        return ([s for woche in stunden for s in woche],
+                zeiten if isinstance(zeiten, list) else [], ab_wochen if isinstance(ab_wochen, list) else [])
 
     def hausaufgaben(self):
         schueler = self._angemeldeter_schueler()

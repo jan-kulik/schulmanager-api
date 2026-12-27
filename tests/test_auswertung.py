@@ -138,3 +138,8 @@ def test_wiederkehrender_termin_behaelt_seine_regel_und_veranstalter_fehlt():
                                           recurrencePattern={"frequency": "Weekly"}, organizer="Vor Nach")])
     assert t["wiederholung"] == {"frequency": "Weekly"}
     assert "Vor Nach" not in t.values()
+
+
+def test_ohne_stundenzeiten_und_ab_wochen():
+    s, = stunden_auswerten([eintrag("regularLesson", stunde())], [], [])
+    assert (s["stunde"], s["von"], s["bis"], s["woche"]) == (3, None, None, None)

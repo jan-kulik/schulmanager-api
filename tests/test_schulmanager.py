@@ -114,3 +114,26 @@ def test_stundenplan_fasst_wochen_zusammen():
 def test_leerzeichen_hinter_der_email_werden_entfernt():
     c = client_aus_umgebung({"SCHULMANAGER_EMAIL": "a@example.org ", "SCHULMANAGER_PASSWORT": "x "})
     assert (c._email, c._passwort) == ("a@example.org", "x ")
+
+
+def stundenplan_antwort(*ergebnisse):
+    return httpx.Response(200, json={"results": [
+        {"status": s, "data": daten} for s, daten in ergebnisse]})
+
+
+@pytest.mark.parametrize("defekt", [(403, None), (500, None), (200, None), (200, {"x": 1})])
+def test_nebendaten_sind_optional_und_warnen_nur_einmal(defekt, caplog):
+    c, _ = client({"associatedStudent": KIND_1}, calls=[
+        stundenplan_antwort((200, ["a"]), defekt, defekt) for _ in range(3)])
+    for _ in range(3):
+        assert c.stundenplan((1, 2)) == (["a"], [], [])
+    assert len(caplog.records) == 2
+    assert "get-class-hours" in caplog.text and "get-occurrences-of-current-term" in caplog.text
+
+
+@pytest.mark.parametrize("defekt", [(403, []), (500, []), (200, None), (200, {"x": 1})])
+def test_stunden_bleiben_pflicht(defekt):
+    c, _ = client({"associatedStudent": KIND_1}, calls=[
+        stundenplan_antwort((200, ["a"]), defekt, (200, []), (200, []))])
+    with pytest.raises(SchulmanagerFehler, match="get-actual-lessons"):
+        c.stundenplan((1, 2), (3, 4))
