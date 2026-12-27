@@ -5,7 +5,8 @@ import time
 import httpx
 import pytest
 
-from schulmanager import AnmeldungGestoppt, SchulmanagerClient, SchulmanagerFehler, client_aus_umgebung
+from schulmanager import (AnmeldungGestoppt, ModulGesperrt, SchulmanagerClient, SchulmanagerFehler,
+                          client_aus_umgebung)
 
 KIND_1 = {"id": 1, "firstname": "Kim"}
 KIND_2 = {"id": 2, "firstname": "Alex"}
@@ -137,3 +138,17 @@ def test_stunden_bleiben_pflicht(defekt):
         stundenplan_antwort((200, ["a"]), defekt, (200, []), (200, []))])
     with pytest.raises(SchulmanagerFehler, match="get-actual-lessons"):
         c.stundenplan((1, 2), (3, 4))
+
+
+def test_status_403_eines_endpunkts_ist_ein_gesperrtes_modul():
+    c, _ = client({"associatedStudent": KIND_1}, calls=[ergebnis(403)])
+    with pytest.raises(ModulGesperrt):
+        c.hausaufgaben()
+
+
+@pytest.mark.parametrize("antwort", [ergebnis(500), httpx.Response(403)])
+def test_andere_fehler_sind_kein_gesperrtes_modul(antwort):
+    c, _ = client({"associatedStudent": KIND_1}, calls=[antwort])
+    with pytest.raises(SchulmanagerFehler) as fehler:
+        c.hausaufgaben()
+    assert not isinstance(fehler.value, ModulGesperrt)

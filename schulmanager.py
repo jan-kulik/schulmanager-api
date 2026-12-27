@@ -30,6 +30,10 @@ class SchulmanagerFehler(Exception):
     """Abruf fehlgeschlagen, ein späterer Versuch kann klappen."""
 
 
+class ModulGesperrt(SchulmanagerFehler):
+    """Der Endpunkt selbst antwortet mit 403: Das Modul ist für den Account nicht freigeschaltet."""
+
+
 class AnmeldungGestoppt(SchulmanagerFehler):
     """Anmeldung oder Konfiguration passt nicht. Erst nach Neustart wieder versuchen."""
 
@@ -136,7 +140,8 @@ class SchulmanagerClient:
         for (modul, endpunkt, _), ergebnis in zip(anfragen, ergebnisse):
             ok = ergebnis.get("status") == 200 and "data" in ergebnis
             if not ok and endpunkt not in optional:
-                raise SchulmanagerFehler(f"{modul}/{endpunkt}: Status {ergebnis.get('status')}")
+                art = ModulGesperrt if ergebnis.get("status") == 403 else SchulmanagerFehler
+                raise art(f"{modul}/{endpunkt}: Status {ergebnis.get('status')}")
             daten.append(ergebnis["data"] if ok else None)
         return daten
 
