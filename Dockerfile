@@ -3,8 +3,6 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY *.py ./
-RUN mkdir /daten && chown nobody /daten
-VOLUME /daten
 USER nobody
-# Genau ein Worker, sonst wird doppelt abgerufen
+# Genau ein Worker, denn Zwischenspeicher und Bremse liegen im Arbeitsspeicher
 CMD ["uvicorn", "dienst:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

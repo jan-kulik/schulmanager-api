@@ -7,9 +7,4 @@ services:
         format: raw # damit $ und # im Passwort unverändert bleiben
     ports:
       - "127.0.0.1:8000:8000"
-    volumes:
-      - daten:/daten
     restart: unless-stopped
-
-volumes:
-  daten:
