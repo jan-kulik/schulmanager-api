@@ -1,12 +1,13 @@
 import base64
 import json
 import time
+from email.utils import formatdate
 
 import httpx
 import pytest
 
 from schulmanager import (AnmeldungGestoppt, ModulGesperrt, SchulmanagerClient, SchulmanagerFehler,
-                          client_aus_umgebung)
+                          ZuVieleAnfragen, client_aus_umgebung)
 
 KIND_1 = {"id": 1, "firstname": "Kim"}
 KIND_2 = {"id": 2, "firstname": "Alex"}
@@ -176,3 +177,22 @@ def test_erste_suche_nach_dem_start_zaehlt_nicht_zur_begrenzung():
         with pytest.raises(SchulmanagerFehler, match="HTTP 400"):
             c.hausaufgaben()
     assert pfade.count("/") == 2  # erste Suche und eine erneute nach dem 400
+
+
+@pytest.mark.parametrize("kopf, sekunden", [
+    ({}, 300), ({"Retry-After": "42"}, 42), ({"Retry-After": "900"}, 900), ({"Retry-After": "bald"}, 300),
+    ({"Retry-After": "Wed, 01 Jan 2020 00:00:00 GMT"}, 0)])
+def test_429_nennt_die_wartezeit(kopf, sekunden):
+    for optionen in ({"login": httpx.Response(429, headers=kopf)}, {"calls": [httpx.Response(429, headers=kopf)]}):
+        c, _ = client({"associatedStudent": KIND_1}, **optionen)
+        with pytest.raises(ZuVieleAnfragen) as fehler:
+            c.hausaufgaben()
+        assert fehler.value.warten == sekunden
+
+
+def test_429_mit_datum_in_der_zukunft():
+    spaeter = formatdate(time.time() + 600, usegmt=True)
+    c, _ = client(login=httpx.Response(429, headers={"Retry-After": spaeter}))
+    with pytest.raises(ZuVieleAnfragen) as fehler:
+        c.hausaufgaben()
+    assert 590 < fehler.value.warten <= 600

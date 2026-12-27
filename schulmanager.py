@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import time
+from email.utils import parsedate_to_datetime
 
 import httpx
 
@@ -28,6 +29,14 @@ ERLAUBT = frozenset({
 
 class SchulmanagerFehler(Exception):
     """Abruf fehlgeschlagen, ein späterer Versuch kann klappen."""
+
+
+class ZuVieleAnfragen(SchulmanagerFehler):
+    """HTTP 429. `warten` sagt, wie viele Sekunden Ruhe sein soll."""
+
+    def __init__(self, warten):
+        super().__init__("Schulmanager bremst gerade (HTTP 429)")
+        self.warten = warten
 
 
 class ModulGesperrt(SchulmanagerFehler):
@@ -211,9 +220,12 @@ class SchulmanagerClient:
 
     def _senden(self, methode, pfad, **optionen):
         try:
-            return self._http.request(methode, pfad, **optionen)
+            antwort = self._http.request(methode, pfad, **optionen)
         except httpx.HTTPError as fehler:
             raise SchulmanagerFehler(f"Netzwerkfehler: {type(fehler).__name__}") from None
+        if antwort.status_code == 429:
+            raise ZuVieleAnfragen(_wartezeit(antwort.headers.get("Retry-After", "")))
+        return antwort
 
 
 def _json(antwort, was):
@@ -226,6 +238,16 @@ def _json(antwort, was):
     if not isinstance(daten, dict):
         raise SchulmanagerFehler(f"{was}: Antwort ist kein JSON-Objekt")
     return daten
+
+
+def _wartezeit(retry_after):
+    """Sekunden aus Retry-After (Zahl oder Datum), sonst 5 Minuten."""
+    if retry_after.isdecimal():
+        return int(retry_after)
+    try:
+        return max(0, parsedate_to_datetime(retry_after).timestamp() - time.time())
+    except ValueError:
+        return 300
 
 
 def _ablauf(jwt):
